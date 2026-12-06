@@ -30,7 +30,7 @@ from sgl_amd_mono.common.plan import first_task
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import ld_f32, plus
 
 from .device import BLOCKS, CM_SYS, WAVES, ld_i32
-from .gemv import _step_load, gemv_loads, gemv_mfmas
+from .gemv import _step_load, _step_mfma
 from .plan import HIDDEN, Q_RANK, ROPE, ROWS
 
 HEADS = 32
@@ -185,20 +185,31 @@ def iq_weights(c, w, ws, task, chains):
 
 
 @flyc.jit
-def stage_iq(c, task, xl, xsl, iq, t0, n):
+def stage_iq(c, task, chains, batch, xl, xsl, iq, t0, n):
     """Index wq_b rows 16 task .. for tokens t0 .. t0 + n (MXFP8 rows in LDS) ->
-    bf16 IQ [T][IQ_ROWS]: the ten 128-K steps spread over the waves, their
-    partials summed in wave order (the same products as the index GEMM)."""
-    tid, red, a = c["tid"], c["red"], c["args"]
-    ops = gemv_loads(
-        c, a["iq_w"], a["iq_ws"], Q_RANK, task * ROWS, nsteps=IQ_STEPS,
-        shuffled=c["shuffled"],
-    )  # fmt: skip
-    gemv_mfmas(c, Q_RANK, xl, xsl, red, ops, rows=n)
+    bf16 IQ [T][IQ_ROWS], the chains on waves 0 .. len(chains)."""
+    tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
+    nch, steps = len(chains), len(chains[0])
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for b0 in range_constexpr(0, steps, IQ_BATCH):
+        ops = batch(b0)
+        for i in range_constexpr(b0, min(b0 + IQ_BATCH, steps)):
+            sts = [ch[i] for ch in chains]
+            if const_expr(all(st is None for st in sts)):
+                continue
+            # a masked step adds zero products (the GEMM's out-of-range K)
+            live = None
+            if const_expr(any(st is None for st in sts)):
+                live = (wave == 0).select(
+                    fx.Int32(int(sts[0] is not None)), fx.Int32(int(sts[1] is not None))
+                ) == 1
+            st = (wave == 0).select(fx.Int32(sts[0] or 0), fx.Int32(sts[-1] or 0))
+            acc = _step_mfma(c, IQ_STEPS, xl, xsl, st, ops[i - b0], acc, live, n)
+    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     if tid < ROWS * n:
         r, tl = tid % ROWS, tid // ROWS
-        v = row_sum(red, r, tl)
+        v = row_sum(red, r, tl, list(range(nch)))
         bo.buffer_store(
             v.to(fx.BFloat16),
             rsrc(iq),

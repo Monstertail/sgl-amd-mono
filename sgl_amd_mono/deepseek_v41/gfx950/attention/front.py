@@ -769,10 +769,18 @@ def run_front(
     chains = c.get("iq_chains")
     if const_expr(chains is not None):
         assert index_query.IQ_TASKS == BLOCKS
+        iq_load = index_query.iq_weights(c, a["iq_w"], a["iq_ws"], bid, chains)
+        # every step's weights in flight through the wait on q (ROCm/ATOM's iq_ops)
+        iq_ops = [iq_load(b0) for b0 in range(0, len(chains[0]), index_query.IQ_BATCH)]
+
+        def iq_batch(b0):
+            return iq_ops[b0 // index_query.IQ_BATCH]
 
     def index_tile(ti, t0, n):
         if const_expr(chains is not None):
-            index_query.stage_iq(c, bid, c["qxl"], c["qxsl"], c["iq"], t0, n)
+            index_query.stage_iq(
+                c, bid, chains, iq_batch, c["qxl"], c["qxsl"], c["iq"], t0, n
+            )
             publish(c, c["iqrdy"], ti * index_query.IQ_TASKS + bid)
 
     qcopy = flag_copy(bid, c["qrdy_stride"])
