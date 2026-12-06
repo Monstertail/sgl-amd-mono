@@ -136,6 +136,9 @@ class MonoBuild(msgspec.Struct, frozen=True):
     iq: bool = False
     # wqkv, wq_b and wo_b in SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE's (16, 16) layout; wo_a row-major
     shuffled: bool = False
+    # K2 pushes wo_b's partials to the ATTN region as tagged pairs (the FFN launch's form), where
+    # check_k2 reads them back, not as sentinel words to ATTNS (consumed by K2's own FFN seam)
+    tagged_attn: bool = False
 
 
 ROUTE = ("experts", "topk", "ug_groups", "swa_width")
@@ -1235,6 +1238,22 @@ def store_normed(normed, t, col, ys, live):
 
 
 @flyc.jit
+def push_attn_pair(c, bases, own, s, t, col, vs):
+    """Push this rank's wo_b partial pair of row t at ``col`` to every rank's ATTN region.
+
+    The pairs are ``seam.stage_push``'s; token parallel (``own`` rows a rank), only the
+    row's owner gets it, at its row there."""
+    for p in range_constexpr(len(bases)):
+        dst = preg(bases[p], 0, "attn")
+        if const_expr(own is None):
+            c["put_bf"](dst, 2 * seam.attn_region_pair(c["rank"], t, s, col), vs)
+        else:
+            if t // own == p:
+                pair = seam.attn_region_pair(c["rank"], t - p * own, own, col)
+                c["put_bf"](dst, 2 * pair, vs)
+
+
+@flyc.jit
 def push_attn_sent(c, bases, off, own, s, t, col, vs):
     """Push this rank's wo_b partial pair of row t at ``col`` into every rank's sentinel
     ATTNS region at ``off`` (a word a pair: half a tagged pair's bytes over XGMI);
@@ -1412,6 +1431,8 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
         if const_expr(part is not None):
             # the FFN launch: its partials arrive whole, as tagged pairs
             seam.stage_push(ca, task, part)
+            seam.stage_reduce(ca, task)
+        elif const_expr(key.tagged_attn):
             seam.stage_reduce(ca, task)
         else:
             stage_reduce_sent(ca, task, preg(own, attns, "attns"))
@@ -1795,10 +1816,16 @@ def build_mono_k2(key: MonoBuild):
             amb = Mailbox(tag)
 
             cp = {"put_bf": amb.put_bf, "rank": rank}
-            attns = peer_offsets(s, tp)["attns"]
-            c["wob_out"] = lambda t, col, v0, v1: push_attn_sent(
-                cp, bases, attns, s // tp if key.tok_par else None, s, t, col, [v0, v1]
-            )
+            own_rows = s // tp if key.tok_par else None
+            if const_expr(key.tagged_attn):
+                c["wob_out"] = lambda t, col, v0, v1: push_attn_pair(
+                    cp, bases, own_rows, s, t, col, [v0, v1]
+                )
+            else:
+                attns = peer_offsets(s, tp)["attns"]
+                c["wob_out"] = lambda t, col, v0, v1: push_attn_sent(
+                    cp, bases, attns, own_rows, s, t, col, [v0, v1]
+                )
             epoch_begin({"bid": bid, "tid": fx.thread_idx.x}, epoch, ep)
             if const_expr(key.index):
                 # the indexer's top-k came after K1; each split task waits on its token's krdy
