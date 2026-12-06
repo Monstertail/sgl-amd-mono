@@ -1303,28 +1303,19 @@ def down_round_ucs(c, rnd, slots, nu):
     return [fx.min(wave + WAVES * (slots * rnd + i), nu - 1) for i in range(slots)]
 
 
-def ug_flags_peek(c, ucs, flags=None):
-    """The first load of a down round's ug flags, issued a round early."""
-    flags = down_ug_flags(c, ucs) if flags is None else flags
-    ws = [ld_vec(c["ugf"].value, f * 2, 2, cm=CM_DEV) for f in flags]
-    return fx.Vector.from_elements([w[e] for w in ws for e in range(2)], fx.Int32)
+def ug_flag_specs(c, ucs):
+    return [(c["ugf"], f, 1) for f in down_ug_flags(c, ucs)]
+
+
+def ug_flags_peek(c, ucs):
+    """The first load of a down round's ug flags (``poll_issue``), issued a round early."""
+    return c["poll_issue"](ug_flag_specs(c, ucs))
 
 
 @flyc.jit
-def ug_flags_settle(c, ucs, v):
-    """``poll`` the round's ug flags from their early load ``v``."""
-    flags = down_ug_flags(c, ucs)
-    tag = c["poll"].__self__.tag
-
-    def pending(x):
-        bad = x[1] != tag
-        for e in range_constexpr(3, 2 * len(flags), 2):
-            bad = bad | (x[e] != tag)
-        return bad
-
-    while pending(v):
-        rocdl.s_sleep(1)
-        v = ug_flags_peek(c, ucs, flags)
+def ug_flags_settle(c, ucs, first):
+    """Wait, under the guard, for the round's ug flags from their early load ``first``."""
+    c["poll_wait"](ug_flag_specs(c, ucs), first)
 
 
 @flyc.jit
