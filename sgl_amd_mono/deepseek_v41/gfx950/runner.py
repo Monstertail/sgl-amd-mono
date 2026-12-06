@@ -35,7 +35,7 @@ from .layer import (
 from .stages.dims import Dims as MoeDims
 from .stages.moe_shape import EXPERTS
 from .stages.moe_shape import TOPK as ROUTE_TOPK
-from .token_par import token_par
+from .token_par import SENT_REGIONS, peer_layout, token_par
 
 __all__ = [
     "BLOCKS",
@@ -339,6 +339,12 @@ class DSV41MonoRunner:
         half = peer_half_bytes(tp)
         self.peer = PeerBuffer(2 * half + guard.FLAG_BYTES, group, rank, tp, dev)
         self.peer.bytes.zero_()
+        # the sentinel regions start (and stay, between a push and its read) all SENT
+        lay = peer_layout(MAX_TOKENS, tp)
+        for region in SENT_REGIONS:
+            off, n = lay[region]
+            for par in range(2):
+                self.peer.bytes[par * half + off : par * half + off + n].fill_(255)
         self._kernels: dict = {}
         # the index sources' indexer (``enable_k2i``): the target's runner only
         self.k2i = None

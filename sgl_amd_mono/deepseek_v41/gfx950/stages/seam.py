@@ -19,6 +19,8 @@ from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import (
     batched_rounds,
+    bf2_f32,
+    bf16_pair,
     bf16_round,
     bf_hi,
     bf_lo,
@@ -67,6 +69,31 @@ def scratch_layout(tokens: int) -> dict[str, tuple[int, int]]:
         "pmix": SLICES * tokens * PART,
     }
     return pair_layout(pairs.items())
+
+
+def k1_lds(tokens: int):
+    """K1's seam LDS: the reductions, a slice's rows and its projections."""
+
+    @fx.struct
+    class SeamLds:
+        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
+        rl: fx.Array[fx.Float32, tokens * KT, 16]
+        fl: fx.Array[fx.Float32, MIX * KT, 16]
+
+    return SeamLds
+
+
+def ffn_lds(tokens: int):
+    """The FFN seam's LDS: K1's and the owed post-mix rows a slice folds in (``pend_lds``)."""
+
+    @fx.struct
+    class SeamLds:
+        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
+        rl: fx.Array[fx.Float32, tokens * KT, 16]
+        fl: fx.Array[fx.Float32, MIX * KT, 16]
+        pl: fx.Array[fx.Float32, tokens * COLS, 16]
+
+    return SeamLds
 
 
 def attn_peer_bytes(tokens: int, tp: int) -> int:
@@ -337,20 +364,29 @@ def stage_norm(c, t, store):
     mine = tid < 256
     cols = [tt * 8 + 2048 * ch for ch in range(3)]
     at = [fx.min(cols[ch], HIDDEN - 8) for ch in range(3)]
-    # the norm weights first: they do not wait on the LIN rows
-    wts = [[ld_bf(a["norm_w"], at[ch] + j) for j in range(8)] for ch in range(3)]
+    # the norm weights first (8 bf16 in one 16 B load), then the LIN row (4 pairs,
+    # 8 bf16, in one load a chunk): scalar 2 B loads had the norm's latency bound
+    wts = []
+    for ch in range_constexpr(3):
+        wv = fx.Vector(
+            bo.buffer_load(rsrc(a["norm_w"]), at[ch] // 2, vec_width=4, dtype=T.i32)
+        )
+        wts.append(
+            [z for k in range_constexpr(4) for z in (bf_lo(wv[k]), bf_hi(wv[k]))]
+        )
     words = c["poll"](
         [
-            (c["lin"], (t * HIDDEN + at[ch]) // 2 + k, 1)
+            (c["lin"], (t * HIDDEN + at[ch]) // 2 + 2 * h, 2)
             for ch in range(3)
-            for k in range(4)
+            for h in range(2)
         ]
     )
     xs = []
     for ch in range_constexpr(3):
         v = []
-        for k in range_constexpr(4):
-            v += [bf_lo(words[4 * ch + k][0]), bf_hi(words[4 * ch + k][0])]
+        for h in range_constexpr(2):
+            for k in range_constexpr(2):
+                v += [bf_lo(words[2 * ch + h][k]), bf_hi(words[2 * ch + h][k])]
         xs.append([(cols[ch] < HIDDEN).select(x, fx.Float32(0.0)) for x in v])
     sgl = c.get("sgl", False)
     if const_expr(sgl):
@@ -382,6 +418,227 @@ def stage_norm(c, t, store):
         ys = [bf16_round((xs[ch][j] * r) * wts[ch][j]) for j in range(8)]
         store(t, at[ch], ys, mine & (cols[ch] < HIDDEN))
     gpu.barrier()
+
+
+# ---------------------------------------------------------------- reduce + slice
+QUAD = 4  # columns a thread of ``stage_reduce_slice``
+
+
+def ld_vec(ptr, i, n, f32=False):
+    """``n`` f32 (or i32 words) of a row at element/word ``i``, as a Vector (one
+    of them as a one-element list: there is no one-lane vector)."""
+    t = T.f32 if f32 else T.i32
+    if const_expr(n == 1):
+        return [fx.Int32(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=t))]
+    return fx.Vector(bo.buffer_load(rsrc(ptr), i, vec_width=n, dtype=t))
+
+
+def quad_pend(ws, q):
+    """The TP ranks' partials of a thread's four columns, summed in rank order
+    and rounded as ``stage_reduce`` stores them."""
+    pend = []
+    for p in range_constexpr(q // 2):
+        acc0, acc1 = bf2_f32(ws[0][p])
+        for src in range_constexpr(1, len(ws)):
+            lo, hi = bf2_f32(ws[src][p])
+            acc0, acc1 = acc0 + lo, acc1 + hi
+        pend += [bf16_round(acc0), bf16_round(acc1)]
+    return pend
+
+
+@flyc.jit
+def quad_rows(c, task, t, col, ws, rw, cmv, postv, prev, q):
+    """A thread's (token t, columns col .. + q - 1) of ``stage_reduce_slice``: the
+    TP partials ``ws``, R_new of the four streams, the layer input."""
+    rl, a = c["rl"], c["args"]
+    pend = quad_pend(ws, q)
+    cc = col - task * COLS
+    r = [
+        [x for j in range_constexpr(q // 2) for x in bf2_f32(rw[h][j])]
+        for h in range(HC)
+    ]
+    rows = []
+    for o in range_constexpr(HC):
+        cm = [fx.Float32(cmv[h][o]) for h in range(HC)]
+        post = fx.Float32(postv[o])
+        vs = []
+        for k in range_constexpr(q):
+            v = post * pend[k] + (r[0][k] * cm[0])
+            for h in range_constexpr(1, HC - 1):
+                v = v + cm[h] * r[h][k]
+            v = bf16_round(fma(cm[HC - 1], r[HC - 1][k], v))
+            fx.ptr_store(v, rl + (t * KT + o * COLS + cc + k))
+            vs.append(v)
+        words = [
+            bf16_pair(vs[2 * m], vs[2 * m + 1]).bitcast(fx.Int32)
+            for m in range_constexpr(q // 2)
+        ]
+        at = ((t * HC + o) * HIDDEN + col) // 2
+        if const_expr(q == 2):
+            bo.buffer_store(words[0], rsrc(a["res_out"]), at)
+        else:
+            bo.buffer_store(
+                fx.Vector.from_elements(words, fx.Int32), rsrc(a["res_out"]), at
+            )
+        rows.append(vs)
+    outs = []
+    for k in range_constexpr(q):
+        acc = fx.Float32(0.0)
+        for h in range_constexpr(HC):
+            acc = acc + fx.Float32(prev[h]) * rows[h][k]
+        outs.append(acc)
+    c["put_bf"](c["lin"], t * HIDDEN + col, outs)
+
+
+@flyc.jit
+def stage_reduce_slice(c, task):
+    """The FFN seam's TP sum folded into ``stage_slice``: one pass over the
+    residual streams, the partials polled behind the loads that do not need
+    them. The same values as ``stage_reduce`` then ``stage_slice``."""
+    s, tid = c["S"], c["tid"]
+    c0 = task * COLS
+    fn = slice_fn_loads(c, task)
+    # a short slice fills more of a CTA with two columns a thread; wider ones
+    # keep the four-column loads
+    q = 2 if s <= 8 else QUAD
+    n = s * COLS // q
+    idx = fx.min(tid, n - 1)
+    t = idx // (COLS // q)
+    col = c0 + q * (idx % (COLS // q))
+    rw = [
+        ld_vec(c["args"]["res_in"], ((t * HC + h) * HIDDEN + col) // 2, q // 2)
+        for h in range(HC)
+    ]
+    cmv = [ld_vec(c["args"]["comb_in"], (t * HC + h) * HC, 4, True) for h in range(HC)]
+    postv = ld_vec(c["args"]["post_in"], t * HC, 4, True)
+    prev = ld_vec(c["args"]["pre_in"], t * HC, 4, True)
+    if tid < n:
+        own = preg(c["sym"], 0, "attn")
+        ws = c["poll"](
+            [
+                (own, attn_region_pair(src, t, s, col), q // 2)
+                for src in range(c["d"].tp)
+            ]
+        )
+        quad_rows(c, task, t, col, ws, rw, cmv, postv, prev, q)
+    for i in range_constexpr(len(fn)):
+        e = tid + THREADS * i
+        if e < MIX * KT:
+            fx.ptr_store(fn[i], c["fl"] + e)
+    gpu.barrier()
+    # sum of squares: token t on wave t % WAVES, two columns a lane
+    for t in range_constexpr(s):
+        if c["wave"] == t % WAVES:
+            x0 = fx.ptr_load(c["rl"] + (t * KT + 2 * c["lane"]))
+            x1 = fx.ptr_load(c["rl"] + (t * KT + 2 * c["lane"] + 1))
+            sq = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
+            if c["lane"] == 0:
+                c["put"](c["pmix"], (task * s + t) * PART + MIX, sq)
+    for t0, n in token_tiles(s):
+        slice_mix(c, task, t0, n)
+
+
+@flyc.jit
+def quad_rows_k1(c, task, t, col, rw, cmv, postv, prev, pendv):
+    """A thread's (token t, columns col .. + 3) of K1's seam: R_new of the four
+    streams, the layer input (and, ``aux_on``, DSpark's capture)."""
+    rl, a = c["rl"], c["args"]
+    fold = c.get("fold", True)
+    cc = col - task * COLS
+    r = [[x for j in range_constexpr(2) for x in bf2_f32(rw[h][j])] for h in range(HC)]
+    rows = []
+    for o in range_constexpr(HC):
+        vs = []
+        if const_expr(fold):
+            cm = [fx.Float32(cmv[h][o]) for h in range(HC)]
+            post = fx.Float32(postv[o])
+        for k in range_constexpr(QUAD):
+            if const_expr(fold):
+                v = post * pendv[k] + (r[0][k] * cm[0])
+                for h in range_constexpr(1, HC - 1):
+                    v = v + cm[h] * r[h][k]
+                v = bf16_round(fma(cm[HC - 1], r[HC - 1][k], v))
+            else:
+                # the residual arrives settled: stream o as is
+                v = r[o][k]
+            fx.ptr_store(v, rl + (t * KT + o * COLS + cc + k))
+            vs.append(v)
+        words = [
+            bf16_pair(vs[2 * m], vs[2 * m + 1]).bitcast(fx.Int32)
+            for m in range_constexpr(2)
+        ]
+        at = ((t * HC + o) * HIDDEN + col) // 2
+        bo.buffer_store(
+            fx.Vector.from_elements(words, fx.Int32), rsrc(a["res_out"]), at
+        )
+        rows.append(vs)
+    outs = []
+    for k in range_constexpr(QUAD):
+        acc = fx.Float32(0.0)
+        for h in range_constexpr(HC):
+            acc = acc + fx.Float32(prev[h]) * rows[h][k]
+        outs.append(acc)
+    c["put_bf"](c["lin"], t * HIDDEN + col, outs)
+    aux_on = c.get("aux_on")
+    if const_expr(aux_on is not None):  # noqa: SIM102
+        if aux_on:
+            means = []
+            for k in range_constexpr(QUAD):
+                tot = rows[0][k]
+                for h in range_constexpr(1, HC):
+                    tot = tot + rows[h][k]
+                means.append(bf16_round(tot * fx.Float32(1.0 / HC)))
+            for k in range_constexpr(QUAD):
+                bo.buffer_store(
+                    means[k].to(fx.BFloat16),
+                    rsrc(a["aux_out"]),
+                    t * a["aux_stride"] + col + k,
+                )
+
+
+@flyc.jit
+def stage_slice_k1(c, task):
+    """K1's seam slice: the residual streams, R_new and the layer input in one
+    vectorized pass (the same values as ``stage_slice``)."""
+    s, tid = c["S"], c["tid"]
+    c0 = task * COLS
+    fn = slice_fn_loads(c, task)
+    n = s * COLS // QUAD
+    idx = fx.min(tid, n - 1)
+    t = idx // (COLS // QUAD)
+    col = c0 + QUAD * (idx % (COLS // QUAD))
+    fold = c.get("fold", True)
+    rw = [
+        ld_vec(c["args"]["res_in"], ((t * HC + h) * HIDDEN + col) // 2, 2)
+        for h in range(HC)
+    ]
+    prev = ld_vec(c["args"]["pre_in"], t * HC, 4, True)
+    if const_expr(fold):
+        cmv = [
+            ld_vec(c["args"]["comb_in"], (t * HC + h) * HC, 4, True) for h in range(HC)
+        ]
+        postv = ld_vec(c["args"]["post_in"], t * HC, 4, True)
+        pw = ld_vec(c["args"]["pend"], (t * HIDDEN + col) // 2, 2)
+        pendv = [x for q in range(2) for x in bf2_f32(pw[q])]
+    else:
+        cmv = postv = pendv = None
+    if tid < n:
+        quad_rows_k1(c, task, t, col, rw, cmv, postv, prev, pendv)
+    for i in range_constexpr(len(fn)):
+        e = tid + THREADS * i
+        if e < MIX * KT:
+            fx.ptr_store(fn[i], c["fl"] + e)
+    gpu.barrier()
+    # sum of squares: token t on wave t % WAVES, two columns a lane
+    for t in range_constexpr(s):
+        if c["wave"] == t % WAVES:
+            x0 = fx.ptr_load(c["rl"] + (t * KT + 2 * c["lane"]))
+            x1 = fx.ptr_load(c["rl"] + (t * KT + 2 * c["lane"] + 1))
+            sq = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
+            if c["lane"] == 0:
+                c["put"](c["pmix"], (task * s + t) * PART + MIX, sq)
+    for t0, n in token_tiles(s):
+        slice_mix(c, task, t0, n)
 
 
 # ---------------------------------------------------------------- reduce
@@ -418,14 +675,15 @@ def reduce_attn_pair(c, task, idx):
 def stage_push(c, task, part):
     """Push this rank's attention partial at this slice's 32 columns to every rank's ATTN region."""
     s, tid, tp = c["S"], c["tid"], c["d"].tp
-    for pas in range_constexpr(0, s * COLS // 2, THREADS):
+    # four columns a thread: one 16 B store a rank, not two 8 B ones
+    for pas in range_constexpr(0, s * COLS // 4, THREADS):
         idx = plus(pas, tid)
-        if idx < s * COLS // 2:
-            t = idx // (COLS // 2)
-            col = task * COLS + 2 * (idx % (COLS // 2))
+        if idx < s * COLS // 4:
+            t = idx // (COLS // 4)
+            col = task * COLS + 4 * (idx % (COLS // 4))
             w = bo.buffer_load(
-                rsrc(part), (t * HIDDEN + col) // 2, vec_width=1, dtype=T.i32
+                rsrc(part), (t * HIDDEN + col) // 2, vec_width=2, dtype=T.i32
             )
             pair = attn_region_pair(c["rank"], t, s, col)
             for p in range_constexpr(tp):
-                c["put_words"](preg(c["peer_addr"](p), 0, "attn"), pair, [w])
+                c["put_words"](preg(c["peer_addr"](p), 0, "attn"), pair, [w[0], w[1]])
