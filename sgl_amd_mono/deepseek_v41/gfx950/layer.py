@@ -1016,11 +1016,7 @@ def build_mono_k1(key: MonoBuild):
             def seam_slice():
                 stamp(c, 32)
                 for task in range(first_task(bid, 0), SLICES, BLOCKS):
-                    # the vectorized pass only where it fills a wave without spilling
-                    if s in (12, 24, 25, 48) and key.fold:
-                        seam.stage_slice_k1(ca, task)
-                    else:
-                        stage_slice(ca, task)
+                    stage_slice(ca, task)
                 gpu.barrier()
                 stamp(c, 33)
                 if const_expr(key.iq and early_iw):
