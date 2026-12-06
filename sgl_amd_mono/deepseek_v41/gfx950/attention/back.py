@@ -48,10 +48,14 @@ from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
 from .device import Mailbox, fp8x8_bf16, ld_i32, mx_code, mx_mul, pow2
 from .gemv import (
     RED,
+    bf16_gemv_loads,
+    bf16_gemv_mfmas,
     gemv_loads,
     gemv_mfmas,
     rows_loads,
     rows_store,
+    words_loads,
+    words_store,
 )
 from .plan import (
     COPIES,
@@ -522,27 +526,18 @@ def stage_combine(c, unit):
     for i in range_constexpr(4):
         e, od = o[2 * i], o[2 * i + 1]
         y += [e * cs[i] + od * sn[i], od * cs[i] - e * sn[i]]
-    # vLLM's MXFP8 of each 32 dims: four lanes a group, one scale code
-    amax = abs(y[0])
-    for v in y[1:]:
-        amax = fx.max(amax, abs(v))
-    code = mx_code(butterfly(amax, (1, 2), fx.max))
-    mul = mx_mul(code)
-    w0 = fp8_pack4(*[clamp_fp8(y[i] * mul) for i in range(4)])
-    w1 = fp8_pack4(*[clamp_fp8(y[4 + i] * mul) for i in range(4)])
+    words = [
+        fx.Vector.from_elements([y[2 * i], y[2 * i + 1]], fx.Float32)
+        .to(fx.BFloat16)
+        .bitcast(fx.Int32)[0]
+        for i in range(4)
+    ]
     bo.buffer_store(
-        fx.Vector.from_elements([w0, w1], fx.Int32),
+        fx.Vector.from_elements(words, fx.Int32),
         rsrc(c["xo"]),
-        t * (d.q_rows // 4) + (h * HEAD_DIM + d0) // 4,
+        t * (d.q_rows // 2) + (h * HEAD_DIM + d0) // 2,
         cache_modifier=CM_DEV,
     )
-    if lane % 4 == 0:
-        bo.buffer_store(
-            code,
-            rsrc(c["xos"]),
-            t * (d.q_rows // 32) + (h * HEAD_DIM + d0) // 32,
-            cache_modifier=CM_DEV,
-        )
     publish(c, c["crdy"], t * hg_n + hg, c["crdy_stride"])
 
 
@@ -551,12 +546,11 @@ def stage_combine(c, unit):
 
 @flyc.jit
 def stage_woa(c, task, acc, t0, n):
-    """Rows 32 task .. of wo_a from the waves' accumulators (``gemv_mfmas``)
+    """Rows 32 task .. of wo_a from the waves' accumulators (``bf16_gemv_mfmas``)
     -> bf16 -> vLLM's MXFP8 of the 32 -> X8B, wo_b's input."""
     tid, red, d, lane = c["tid"], c["red"], c["d"], c["lane"]
     split = WOA_SPLIT_K
-    if const_expr(acc is not None):
-        fx.ptr_store(acc, red + (c["wave"] * 64 + lane) * 4)
+    fx.ptr_store(acc, red + (c["wave"] * 64 + lane) * 4)
     gpu.barrier()
     mine = tid < WOA_ROWS * n
     tl = fx.min(tid // WOA_ROWS, n - 1)
@@ -767,15 +761,8 @@ def run_back(c, key, bid):
     woa_unit = first_task(bid, WOA0)
     has_woa = woa_unit < units
     woa_t = fx.min(woa_unit % woa_tasks, woa_tasks - 1)
-    ops = gemv_loads(
-        c,
-        a["woa"],
-        a["woa_s"],
-        group_k,
-        woa_t * WOA_ROWS,
-        WOA_SPLIT_K,
-        tiled=True,
-        pred=has_woa,
+    ops = bf16_gemv_loads(
+        c, a["woa"], a["woa_s"], group_k, woa_t * WOA_ROWS, WOA_SPLIT_K, pred=has_woa
     )
     wob_unit = first_task(bid, WOB0)
     # a task a CTA, or two on the first ``wob_tasks - BLOCKS``: every CTA runs every
@@ -808,37 +795,17 @@ def run_back(c, key, bid):
             lambda u: ccopy + (t0 + u) * (heads // COMB_HEADS) + grp,
         )
         stamp(c, 9)
-        xo = (
-            c["xo"],
-            c["xos"],
-            q_rows // 4,
-            grp * group_k // 4,
-            group_k // 4,
-            q_rows // 32,
-            grp * group_k // 32,
-            group_k // 32,
-        )
-        rows_store(
-            c,
-            rows_loads(c, *xo, t0, n),
-            group_k // 4,
-            group_k // 32,
-            c["xl"],
-            c["xsl"],
-            n,
-        )
-        gemv_mfmas(
-            c,
-            group_k,
-            c["xl"],
-            c["xsl"],
-            c["red"],
-            ops,
-            WOA_SPLIT_K,
-            tiled=True,
-            rows=n,
-        )
-        stage_woa(c, woa_t, None, t0, n)
+        # the group's XO rows a K half at a time, the next half's loads in flight
+        off = [(grp * group_k + h * group_k // 2) // 2 for h in range(2)]
+        regs = words_loads(c, c["xo"], q_rows // 2, off[0], half_w, t0, n)
+        acc = fx.Vector.filled(4, 0.0, fx.Float32)
+        for h in range_constexpr(2):
+            words_store(c, regs, half_w, c["xl"], n)
+            if const_expr(h == 0):
+                regs = words_loads(c, c["xo"], q_rows // 2, off[1], half_w, t0, n)
+            acc = bf16_gemv_mfmas(c, group_k, c["xl"], ops, acc, h, n)
+            gpu.barrier()  # the next half's rows overwrite the LDS
+        stage_woa(c, woa_t, acc, t0, n)
 
     if has_woa:
         if const_expr(woa_spread):

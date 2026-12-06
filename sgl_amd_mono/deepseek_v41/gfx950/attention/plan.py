@@ -165,8 +165,7 @@ def back_scratch(s: int, d: Dims, start: int = 0) -> dict:
             ("part", s * nchunk * d.heads * HEAD_DIM * 2),  # bf16 partials
             ("pstat", s * nchunk * d.heads * 8),  # (max, sum) f32
             ("srdy", COPIES * flag_stride(s * nchunk) * PAIR),
-            ("xo", s * d.q_rows),  # e4m3 words: wo_a's MXFP8 input
-            ("xos", s * d.q_rows // 32 * 4),  # an i32 code a group
+            ("xo", s * d.q_rows * 2),  # bf16: wo_a reads it unquantized
             ("crdy", COPIES * flag_stride(s * d.heads // 8) * PAIR),
             ("x8b", s * d.o_rows),
             ("x8bs", s * d.o_rows // 32 * 4),
